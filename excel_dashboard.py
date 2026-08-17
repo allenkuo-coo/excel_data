@@ -1,23 +1,51 @@
 import os
 import sys
+from collections import defaultdict, deque
 from datetime import date
+import hmac
+import logging
 from pathlib import Path
+import threading
+import time
 from urllib.parse import urlencode
+import uuid
 
-import requests
 from dotenv import load_dotenv
-from flask import Flask, request
+from flask import Flask, Response, g, jsonify, request
+from werkzeug.security import check_password_hash
+
+from astron_dashboard_source import AstronAPIError, AstronDashboardSource
 
 
 BASE_DIR = Path(__file__).resolve().parent
-PROJECT_DIR = BASE_DIR.parent / "crawlers_v2"
-ENV_PATH = PROJECT_DIR / ".env"
-DEFAULT_API_BASE_URL = "https://api2.astronx.ai/api"
-API_PAGE_SIZE = 1000
-
-_api_session = requests.Session()
+_LEGACY_CONFIG_DIR = BASE_DIR.parent / "crawlers_v2"
+PROJECT_DIR = Path(
+    os.getenv("EXCEL_DASHBOARD_CONFIG_DIR")
+    or (_LEGACY_CONFIG_DIR if _LEGACY_CONFIG_DIR.is_dir() else BASE_DIR)
+).expanduser().resolve()
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+
+load_dotenv(BASE_DIR / ".env")
+if PROJECT_DIR != BASE_DIR:
+    load_dotenv(PROJECT_DIR / ".env", override=True)
+load_dotenv(BASE_DIR / ".env.dashboard", override=True)
+load_dotenv(PROJECT_DIR / ".env.dashboard", override=True)
+
+WORKBOOK_DIR = Path(os.getenv("EXCEL_DASHBOARD_WORKBOOK_DIR", str(BASE_DIR))).expanduser().resolve()
+
+AUTH_USERNAME = os.getenv("DASHBOARD_AUTH_USERNAME", "")
+AUTH_PASSWORD_HASH = os.getenv("DASHBOARD_AUTH_PASSWORD_HASH", "")
+if not AUTH_USERNAME or not AUTH_PASSWORD_HASH:
+    raise RuntimeError("DASHBOARD_AUTH_USERNAME and DASHBOARD_AUTH_PASSWORD_HASH are required")
+
+AUTH_FAILURES = defaultdict(deque)
+REQUEST_WINDOWS = defaultdict(deque)
+AUTH_LOCK = threading.RLock()
+REQUEST_LIMIT = max(10, int(os.getenv("DASHBOARD_RATE_LIMIT_PER_MINUTE", "120")))
+RENDER_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("DASHBOARD_MAX_CONCURRENT_REQUESTS", "4"))))
+AUTH_HASH_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("DASHBOARD_MAX_CONCURRENT_AUTH_CHECKS", "2"))))
 
 WORKBOOK_FILES = {
     "market": "大盤檢查表.xlsm",
@@ -29,72 +57,120 @@ WORKBOOK_LABELS = {
     "chip": "籌碼分析",
 }
 
-
-def api_config():
-    load_dotenv(ENV_PATH)
-    return {
-        "base_url": os.getenv("ASTRONX_API_BASE_URL", DEFAULT_API_BASE_URL).rstrip("/"),
-        "api_key": os.getenv("ASTRONX_API_KEY") or os.getenv("SQL_API_KEY") or os.getenv("API_KEY"),
-        "timeout": float(os.getenv("ASTRONX_API_TIMEOUT", "30")),
-    }
+DATA_SOURCE = AstronDashboardSource.from_environment(WORKBOOK_DIR, PROJECT_DIR, WORKBOOK_FILES)
 
 
-def api_rows(table, select=None, filters=None, order=None, limit=None):
-    cfg = api_config()
-    if not cfg["api_key"]:
-        raise RuntimeError(
-            "Missing API key. Set ASTRONX_API_KEY in the environment or in "
-            f"{ENV_PATH}."
-        )
+def _client_ip():
+    return request.remote_addr or "unknown"
 
-    params = {}
-    if select:
-        params["select"] = select
-    if filters:
-        params.update(filters)
-    if order:
-        params["order"] = order
 
-    headers = {
-        "Accept": "application/json",
-        "X-API-Key": cfg["api_key"],
-    }
-    url = f"{cfg['base_url']}/{table.strip('/')}"
+def _trim_window(events, now, seconds):
+    while events and events[0] <= now - seconds:
+        events.popleft()
 
-    rows = []
-    offset = 0
-    while True:
-        page_limit = API_PAGE_SIZE if limit is None else min(API_PAGE_SIZE, limit - len(rows))
-        if page_limit <= 0:
-            break
-        page_params = dict(params)
-        page_params["limit"] = str(page_limit)
-        if offset:
-            page_params["offset"] = str(offset)
 
-        resp = _api_session.get(url, params=page_params, headers=headers, timeout=cfg["timeout"])
+def _cap_rate_state(mapping, current_key, max_keys=4096):
+    """Keep distributed bad traffic from growing the in-memory limiter forever."""
+    while len(mapping) > max_keys:
+        oldest_key = next(iter(mapping))
+        if oldest_key == current_key and len(mapping) > 1:
+            oldest_key = next(key for key in mapping if key != current_key)
+        mapping.pop(oldest_key, None)
+
+
+def _valid_credentials():
+    auth = request.authorization
+    if not auth:
+        return False
+    username_ok = hmac.compare_digest(auth.username or "", AUTH_USERNAME)
+    try:
+        password_ok = check_password_hash(AUTH_PASSWORD_HASH, auth.password or "")
+    except (TypeError, ValueError):
+        password_ok = False
+    return username_ok and password_ok
+
+
+def _unauthorized(status=401):
+    headers = {"WWW-Authenticate": 'Basic realm="Astron Excel Dashboard", charset="UTF-8"'} if status == 401 else {}
+    if status == 429:
+        headers["Retry-After"] = "60"
+    return Response("Authentication required" if status == 401 else "Too many requests", status=status, headers=headers, mimetype="text/plain")
+
+
+@app.before_request
+def protect_dashboard():
+    if request.endpoint in {"healthz", "favicon"}:
+        return None
+    now = time.monotonic()
+    client = _client_ip()
+    is_loopback = client in {"127.0.0.1", "::1"}
+    if not request.is_secure and not is_loopback:
+        return Response("HTTPS is required", status=426, mimetype="text/plain")
+
+    # Reject locked/rate-limited clients before running the deliberately
+    # expensive scrypt password check.
+    with AUTH_LOCK:
+        failures = AUTH_FAILURES[client]
+        _trim_window(failures, now, 900)
+        requests_for_client = REQUEST_WINDOWS[client]
+        _trim_window(requests_for_client, now, 60)
+        if len(failures) >= 8 or len(requests_for_client) >= REQUEST_LIMIT:
+            return _unauthorized(429)
+
+    auth = request.authorization
+    if auth is None:
+        valid = False
+    elif not AUTH_HASH_SLOTS.acquire(blocking=False):
+        return Response("Authentication service is busy; retry shortly", status=503, mimetype="text/plain")
+    else:
         try:
-            resp.raise_for_status()
-        except requests.HTTPError as exc:
-            raise RuntimeError(f"API request failed for {table}: {resp.text[:500]}") from exc
+            valid = _valid_credentials()
+        finally:
+            AUTH_HASH_SLOTS.release()
 
-        page = resp.json()
-        if not isinstance(page, list):
-            raise RuntimeError(f"API returned non-list response for {table}: {page!r}")
-        rows.extend(page)
-        if len(page) < page_limit or (limit is not None and len(rows) >= limit):
-            break
-        offset += len(page)
+    with AUTH_LOCK:
+        failures = AUTH_FAILURES[client]
+        _trim_window(failures, now, 900)
+        if not valid:
+            if len(failures) >= 8:
+                return _unauthorized(429)
+            failures.append(now)
+            _cap_rate_state(AUTH_FAILURES, client)
+            return _unauthorized(401)
+        failures.clear()
+        requests_for_client = REQUEST_WINDOWS[client]
+        _trim_window(requests_for_client, now, 60)
+        if len(requests_for_client) >= REQUEST_LIMIT:
+            return _unauthorized(429)
+        requests_for_client.append(now)
+        _cap_rate_state(AUTH_FAILURES, client)
+        _cap_rate_state(REQUEST_WINDOWS, client)
+    if request.endpoint in {"index", "api_status_page", "api_status_json"}:
+        if not RENDER_SLOTS.acquire(blocking=False):
+            return Response("Dashboard is busy; retry shortly", status=503, mimetype="text/plain")
+        g.render_slot = True
 
-    return rows
+
+@app.teardown_request
+def release_render_slot(_error=None):
+    if getattr(g, "render_slot", False):
+        RENDER_SLOTS.release()
+        g.render_slot = False
 
 
-def eq(value):
-    return f"eq.{value}"
-
-
-def in_list(values):
-    return "in.(" + ",".join(str(value) for value in values) + ")"
+@app.after_request
+def secure_response(response):
+    response.headers["Cache-Control"] = "private, no-store, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    if request.is_secure:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 
 def fmt(value, decimals=0):
@@ -218,166 +294,15 @@ def bar_chart(rows, label_key, value_key):
 
 
 def get_dates():
-    return api_rows(
-        "tw_twse_market_statistics",
-        select="date",
-        filters={"category": eq("1.一般股票")},
-        order="date.desc",
-        limit=90,
-    )
+    return DATA_SOURCE.available_dates(90)
 
 
 def latest_date():
-    rows = get_dates()
-    return rows[0]["date"] if rows else None
-
-
-def investor_sort_key(row):
-    rank = {
-        "Foreign_Investor": 0,
-        "Investment_Trust": 1,
-        "Dealer_self": 2,
-        "Dealer_Hedging": 3,
-        "total": 9,
-    }
-    investor_type = row.get("investor_type")
-    return (rank.get(investor_type, 8), str(investor_type or ""))
-
-
-def fill_diff_amount(rows):
-    for row in rows:
-        if row.get("diff_amount") is None:
-            row["diff_amount"] = float(row.get("buy_amount") or 0) - float(row.get("sell_amount") or 0)
-    return rows
+    return DATA_SOURCE.latest_date()
 
 
 def workbook_data(selected_date):
-    d = selected_date
-    price_indices = api_rows(
-        "tw_twse_price_indices",
-        select="index_name,close,change_sign,change,change_pct,note",
-        filters={"date": eq(d)},
-        order="index_name.asc",
-    )
-    price_indices.sort(key=lambda row: (row.get("index_name") != "發行量加權股價指數", str(row.get("index_name") or "")))
-
-    market_stats = api_rows(
-        "tw_twse_market_statistics",
-        select="category,amount,volume,transactions",
-        filters={"date": eq(d)},
-        order="category.asc",
-    )
-    institutional = api_rows(
-        "tw_stock_total_institutional_investors",
-        select="investor_type,buy_amount,sell_amount,diff_amount",
-        filters={"date": eq(d)},
-    )
-    institutional = sorted(fill_diff_amount(institutional), key=investor_sort_key)
-
-    margin = api_rows(
-        "tw_stock_total_margin_purchase_short_sale",
-        select="margin_type,buy_volume,sell_volume,cash_repayment,prev_balance,balance",
-        filters={"date": eq(d)},
-        order="margin_type.asc",
-    )
-    maintenance = api_rows(
-        "tw_total_exchange_margin_maintenance",
-        select="margin_maintenance_ratio",
-        filters={"date": eq(d)},
-    )
-    futures = api_rows(
-        "tw_futures_daily_price",
-        select="futures_id,contract_month,trading_session,open,high,low,close,spread,change_percent,volume,settlement_price,open_interest",
-        filters={"date": eq(d), "futures_id": in_list(["TX", "MTX", "TMF", "TE", "TF"])},
-        order="futures_id.asc,contract_month.asc,trading_session.asc",
-        limit=80,
-    )
-    fut_inst = api_rows(
-        "tw_futures_institutional_investors",
-        select="product_name,investor_type,long_deal_volume,short_deal_volume,net_volume,long_oi_volume,short_oi_volume,net_oi",
-        filters={"date": eq(d), "product_name": in_list(["TX", "MTX", "TE", "TF", "TMF"])},
-        order="product_name.asc,investor_type.asc",
-    )
-    fut_ah = api_rows(
-        "tw_futures_institutional_investors_after_hours",
-        select="product_name,investor_type,long_deal_volume,short_deal_volume,net_volume,long_oi_volume,short_oi_volume,net_oi",
-        filters={"date": eq(d)},
-        order="product_name.asc,investor_type.asc",
-    )
-    fut_large = api_rows(
-        "tw_futures_open_interest_large_traders",
-        select="product_name,contract_type,buy_top5_oi,sell_top5_oi,buy_top10_oi,sell_top10_oi,market_oi",
-        filters={"date": eq(d)},
-        order="product_name.asc,contract_type.asc",
-    )
-    opt_inst = api_rows(
-        "tw_option_institutional_investors",
-        select="product_name,call_put,investor_type,long_deal_volume,short_deal_volume,net_volume,long_oi_volume,short_oi_volume,net_oi",
-        filters={"date": eq(d)},
-        order="product_name.asc,call_put.asc,investor_type.asc",
-    )
-    opt_ah = api_rows(
-        "tw_option_institutional_investors_after_hours",
-        select="product_name,call_put,investor_type,long_deal_volume,short_deal_volume,net_volume,long_oi_volume,short_oi_volume,net_oi",
-        filters={"date": eq(d)},
-        order="product_name.asc,call_put.asc,investor_type.asc",
-    )
-    opt_large = api_rows(
-        "tw_option_open_interest_large_traders",
-        select="product_name,call_put,contract_type,buy_top5_oi,sell_top5_oi,buy_top10_oi,sell_top10_oi,market_oi",
-        filters={"date": eq(d)},
-        order="product_name.asc,call_put.asc,contract_type.asc",
-    )
-    option_daily = api_rows(
-        "tw_option_daily",
-        select="option_id,contract_month,strike_price,call_put,trading_session,close,volume,settlement_price,open_interest",
-        filters={"date": eq(d), "option_id": eq("TXO")},
-        order="volume.desc.nullslast",
-        limit=40,
-    )
-    history = api_rows(
-        "tw_twse_price_indices",
-        select="date,close,change_pct",
-        filters={"index_name": eq("發行量加權股價指數")},
-        order="date.desc",
-        limit=45,
-    )
-    history_dates = [row["date"] for row in history]
-    stock_amount_rows = api_rows(
-        "tw_twse_market_statistics",
-        select="date,amount",
-        filters={"date": in_list(history_dates), "category": eq("1.一般股票")},
-        order="date.desc",
-        limit=len(history_dates),
-    ) if history_dates else []
-    stock_amount_by_date = {row["date"]: row.get("amount") for row in stock_amount_rows}
-    for row in history:
-        row["stock_amount"] = stock_amount_by_date.get(row["date"])
-    history = list(reversed(history))
-    oi_history = api_rows(
-        "tw_futures_daily_price",
-        select="date,contract_month,close,volume,open_interest",
-        filters={"futures_id": eq("TX"), "trading_session": eq("position")},
-        order="date.desc,contract_month.asc",
-        limit=120,
-    )
-    return {
-        "price_indices": price_indices,
-        "market_stats": market_stats,
-        "institutional": institutional,
-        "margin": margin,
-        "maintenance": maintenance,
-        "futures": futures,
-        "fut_inst": fut_inst,
-        "fut_ah": fut_ah,
-        "fut_large": fut_large,
-        "opt_inst": opt_inst,
-        "opt_ah": opt_ah,
-        "opt_large": opt_large,
-        "option_daily": option_daily,
-        "history": history,
-        "oi_history": oi_history,
-    }
+    return DATA_SOURCE.daily_bundle(selected_date)
 
 
 def first(rows, key=None, value=None):
@@ -455,8 +380,8 @@ def page(workbook, selected_date, dates, data):
         for row in dates
     )
     workbook_buttons = f"""
-      <a class="wb {'active' if workbook == 'market' else ''}" href="/?workbook=market&date={selected_date}">大盤檢查表</a>
-      <a class="wb {'active' if workbook == 'chip' else ''}" href="/?workbook=chip&date={selected_date}">籌碼分析</a>
+      <a class="wb {'active' if workbook == 'market' else ''}" href="/?mode=summary&workbook=market&date={selected_date}">大盤檢查表</a>
+      <a class="wb {'active' if workbook == 'chip' else ''}" href="/?mode=summary&workbook=chip&date={selected_date}">籌碼分析</a>
     """
 
     common_raw = f"""
@@ -537,9 +462,10 @@ def page(workbook, selected_date, dates, data):
     </section>
     <section id="night" class="band">
       <h2>夜盤</h2>
+      <p class="muted">官方與 FinMind 夜盤法人資料僅提供成交資訊，不提供未平倉資料。</p>
       <div class="grid two">
-        <div><h3>期貨夜盤法人</h3>{render_table(data['fut_ah'], [('product_name','契約'),('investor_type','身份'),('net_volume','成交淨口'),('net_oi','未平倉淨口')], numeric=['net_volume','net_oi'])}</div>
-        <div><h3>選擇權夜盤法人</h3>{render_table(data['opt_ah'], [('product_name','契約'),('call_put','CP'),('investor_type','身份'),('net_volume','成交淨口'),('net_oi','未平倉淨口')], numeric=['net_volume','net_oi'])}</div>
+        <div><h3>期貨夜盤法人</h3>{render_table(data['fut_ah'], [('product_name','契約'),('investor_type','身份'),('net_volume','成交淨口')], numeric=['net_volume'])}</div>
+        <div><h3>選擇權夜盤法人</h3>{render_table(data['opt_ah'], [('product_name','契約'),('call_put','CP'),('investor_type','身份'),('net_volume','成交淨口')], numeric=['net_volume'])}</div>
       </div>
     </section>
     """
@@ -813,30 +739,15 @@ def render_market_chart_area(cell_map, row_start, row_end):
 
 
 def excel_sheet_names(workbook_name):
-    return api_rows(
-        "excel_workbook_sheets",
-        select="sheet_name,sheet_index,state,min_row,min_col,max_row,max_col,populated_col_count,non_empty_count,source_mtime",
-        filters={"workbook_name": eq(workbook_name)},
-        order="sheet_index.asc",
-    )
+    return DATA_SOURCE.excel_sheet_names(workbook_name)
 
 
 def excel_columns(workbook_name, sheet_name):
-    return api_rows(
-        "excel_workbook_sheet_columns",
-        select="col_index,col_letter,non_empty_count",
-        filters={"workbook_name": eq(workbook_name), "sheet_name": eq(sheet_name)},
-        order="col_index.asc",
-    )
+    return DATA_SOURCE.excel_columns(workbook_name, sheet_name)
 
 
 def excel_cells(workbook_name, sheet_name):
-    return api_rows(
-        "excel_workbook_cells",
-        select="row_index,col_index,value_text,formula_text,style_id,fill_color,font_color,font_bold",
-        filters={"workbook_name": eq(workbook_name), "sheet_name": eq(sheet_name)},
-        order="row_index.asc,col_index.asc",
-    )
+    return DATA_SOURCE.excel_cells(workbook_name, sheet_name)
 
 
 def excel_grid_page(workbook_key, sheet_name):
@@ -844,13 +755,13 @@ def excel_grid_page(workbook_key, sheet_name):
     workbook_key = "chip" if workbook_name == WORKBOOK_FILES["chip"] else "market"
     sheets = excel_sheet_names(workbook_name)
     if not sheets:
-        return "<p>Excel workbook has not been imported into DB. Run import_excel_workbooks.py first.</p>", 500
+        return "<p>找不到本機 Excel 基準工作簿。</p>", 500
 
     if not sheet_name or sheet_name not in {row["sheet_name"] for row in sheets}:
         sheet_name = sheets[0]["sheet_name"]
-    sheet_meta = next(row for row in sheets if row["sheet_name"] == sheet_name)
     columns = excel_columns(workbook_name, sheet_name)
     cells = excel_cells(workbook_name, sheet_name)
+    sheet_meta = DATA_SOURCE.excel_sheet_metadata(workbook_name, sheet_name)
     cell_map = {(row["row_index"], row["col_index"]): row for row in cells}
     header_lookup = {
         (row["row_index"], row["col_index"]): row.get("value_text")
@@ -948,7 +859,7 @@ def excel_grid_page(workbook_key, sheet_name):
     <div class="top">
       <div>
         <h1>{html_escape(WORKBOOK_LABELS[workbook_key])} / {html_escape(sheet_name)}</h1>
-        <div class="meta">rows {fmt(row_start)}-{fmt(row_end)} · populated columns {fmt(len(columns))} · cells {fmt(sheet_meta['non_empty_count'])} · imported source mtime {html_escape(sheet_meta['source_mtime'])}</div>
+        <div class="meta">rows {fmt(row_start)}-{fmt(row_end)} · populated columns {fmt(len(columns))} · cells {fmt(sheet_meta['non_empty_count'])} · local XLSM mtime {html_escape(sheet_meta['source_mtime'])}</div>
       </div>
       <div class="workbooks">{workbook_tabs}<a class="summary" href="{html_escape(summary_url)}">Summary view</a></div>
     </div>
@@ -961,22 +872,124 @@ def excel_grid_page(workbook_key, sheet_name):
 </html>"""
 
 
+@app.route("/healthz")
+def healthz():
+    """Anonymous tunnel health check; intentionally performs no upstream call."""
+    return jsonify({"status": "ok"})
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return Response(status=204)
+
+
+@app.route("/api-status.json")
+def api_status_json():
+    report = DATA_SOURCE.connection_report(force=False)
+    return jsonify(
+        {
+            "source": "Astron API",
+            "base_url": DATA_SOURCE.client.public_origin,
+            "api_key_exposed": False,
+            "market_date": latest_date(),
+            "required_endpoints": len(DATA_SOURCE.REQUIRED_ENDPOINTS),
+            "connected": sum(row["state"] == "connected" for row in report),
+            "fresh": sum(row["fresh"] for row in report),
+            "endpoints": report,
+        }
+    )
+
+
+@app.route("/api-status")
+def api_status_page():
+    report = DATA_SOURCE.connection_report(force=False)
+    connected = sum(row["state"] == "connected" for row in report)
+    fresh = sum(row["fresh"] for row in report)
+    errors = sum(row["state"] == "error" for row in report)
+    rows = []
+    for row in report:
+        status = "正常" if row["state"] == "connected" else "空資料" if row["state"] == "empty" else "錯誤"
+        freshness = "同基準日" if row["fresh"] else "落後／無日期"
+        css = "ok" if row["state"] == "connected" and row["fresh"] else "warn" if row["state"] != "error" else "bad"
+        rows.append(
+            f'<tr class="{css}"><td>{html_escape(row["endpoint"])}</td><td>{status}</td><td>{html_escape(row["http"])}</td>'
+            f'<td>{html_escape(row["latest_date"])}</td><td>{freshness}</td><td>{html_escape(row["elapsed_ms"])}</td><td>{html_escape(row["error"])}</td></tr>'
+        )
+    return f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Astron API 連線狀態</title><style>
+    body{{font-family:"Segoe UI","Microsoft JhengHei",sans-serif;margin:0;background:#f4f6f4;color:#202621}}header{{background:#217346;color:white;padding:18px 24px}}h1{{margin:0;font-size:21px}}header p{{margin:5px 0 0;color:#dcece2}}main{{max-width:1500px;margin:auto;padding:18px}}.cards{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:15px}}.card{{background:white;border:1px solid #d8ddd9;border-radius:7px;padding:13px}}.card b{{font-size:24px;display:block;margin-top:6px}}table{{border-collapse:collapse;width:100%;background:white;font-size:13px}}th,td{{border:1px solid #dde2de;padding:8px;text-align:left}}th{{background:#e9efea;position:sticky;top:0}}tr.ok td:nth-child(2),tr.ok td:nth-child(5){{color:#176b3a;font-weight:600}}tr.warn td:nth-child(2),tr.warn td:nth-child(5){{color:#9a6b16;font-weight:600}}tr.bad{{background:#fff0ef;color:#9b2924}}.actions{{display:flex;gap:8px;margin-bottom:14px}}a{{display:inline-block;text-decoration:none;padding:8px 11px;border-radius:4px;background:#217346;color:white}}.note{{font-size:13px;color:#59635c;margin:10px 0 16px}}@media(max-width:800px){{.cards{{grid-template-columns:1fr 1fr}}.table{{overflow:auto}}}}
+    </style></head><body><header><h1>Astron API 連線狀態</h1><p>Dashboard 執行時不直接連 PostgreSQL；金鑰不會回傳至瀏覽器。</p></header><main>
+    <div class="actions"><a href="/?mode=summary&amp;workbook=market">返回 Dashboard</a></div>
+    <div class="cards"><div class="card">必要 endpoints<b>{len(report)}</b></div><div class="card">連線成功<b>{connected}</b></div><div class="card">同基準日<b>{fresh}</b></div><div class="card">錯誤<b>{errors}</b></div></div>
+    <p class="note">API：{html_escape(DATA_SOURCE.client.public_origin)} · 市場基準日：{html_escape(latest_date())}。交易日曆雖預載未來日期，本頁探測會限制在市場基準日內。</p>
+    <div class="table"><table><thead><tr><th>Endpoint</th><th>連線</th><th>HTTP</th><th>最新日期</th><th>新鮮度</th><th>延遲 ms</th><th>錯誤</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
+    </main></body></html>"""
+
+
+@app.errorhandler(AstronAPIError)
+def handle_astron_error(error):
+    event_id = uuid.uuid4().hex[:12]
+    app.logger.log(
+        logging.ERROR,
+        "Astron API request failed event_id=%s path=%s error_type=%s",
+        event_id,
+        request.path,
+        type(error).__name__,
+    )
+    return (
+        f"<!doctype html><html lang='zh-Hant'><meta charset='utf-8'><title>API 連線失敗</title>"
+        f"<body style='font-family:sans-serif;padding:24px'><h1>Astron API 連線失敗</h1>"
+        f"<p>上游資料服務暫時無法回應，請稍後再試。</p>"
+        f"<p>事件編號：{event_id}</p><p><a href='/api-status'>查看逐項連線狀態</a></p></body></html>",
+        503,
+    )
+
+
 @app.route("/")
 def index():
-    mode = request.args.get("mode") or "excel"
+    mode = request.args.get("mode") or "summary"
+    if mode not in {"summary", "excel"}:
+        return Response("Invalid mode", status=400, mimetype="text/plain")
     workbook = request.args.get("workbook") or "market"
     if workbook not in {"market", "chip"}:
-        workbook = "market"
+        return Response("Invalid workbook", status=400, mimetype="text/plain")
     if mode != "summary":
         return excel_grid_page(workbook, request.args.get("sheet"))
 
     dates = get_dates()
-    default_date = latest_date()
-    selected_date = request.args.get("date") or str(default_date)
+    default_date = str(latest_date())
+    allowed_dates = {str(row["date"]) for row in dates}
+    selected_date = request.args.get("date") or default_date
+    if selected_date not in allowed_dates:
+        return Response("Invalid or unavailable trading date", status=400, mimetype="text/plain")
     data = workbook_data(selected_date)
-    return page(workbook, selected_date, dates, data)
+    from live_excel_views import render_live_page
+
+    return render_live_page(
+        workbook,
+        request.args.get("sheet"),
+        selected_date,
+        dates,
+        data,
+        DATA_SOURCE,
+    )
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    app.run(host="127.0.0.1", port=int(os.getenv("EXCEL_DASHBOARD_PORT", "5062")), debug=False)
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    from waitress import serve
+
+    serve(
+        app,
+        host="127.0.0.1",
+        port=int(os.getenv("EXCEL_DASHBOARD_PORT", "5062")),
+        threads=4,
+        connection_limit=50,
+        channel_timeout=180,
+        trusted_proxy="127.0.0.1",
+        trusted_proxy_count=1,
+        trusted_proxy_headers="x-forwarded-for x-forwarded-proto x-forwarded-host",
+        clear_untrusted_proxy_headers=True,
+        ident="",
+    )
